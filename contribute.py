@@ -6,7 +6,7 @@ import os
 import threading
 import urllib.error
 import urllib.request
-from typing import Dict
+from typing import Dict, Optional, Tuple
 
 import config
 
@@ -45,10 +45,9 @@ def worth_offering(params: Dict, result: Dict) -> bool:
     return len(targets) == 1 and targets[0].get("mutation") == "gloomgourd" and bool(targets[0].get("maximize"))
 
 
-def offer(params: Dict, result: Dict) -> None:
-    if not worth_offering(params, result):
-        return
-    body = {
+def _body(params: Dict, result: Dict) -> Dict:
+    """What gets uploaded: the request's problem fields and the layout."""
+    return {
         "params": {k: v for k, v in params.items() if k in ("cells", "targets", "priorities", "effect_weights", "buff_crops")},
         "placements": [
             {"crop": p["crop"], "position": p["position"], "size": p["size"]}
@@ -59,7 +58,21 @@ def offer(params: Dict, result: Dict) -> None:
             for m in result.get("mutations", [])
         ],
     }
-    threading.Thread(target=_send, args=(body,), daemon=True).start()
+
+
+def offer(params: Dict, result: Dict) -> None:
+    """Server mode: upload in the background, report on the console."""
+    if not worth_offering(params, result):
+        return
+    threading.Thread(target=_send, args=(_body(params, result),), daemon=True).start()
+
+
+def offer_now(params: Dict, result: Dict) -> Dict:
+    """Command-line mode: the same offer, but wait for the answer and return it."""
+    if not worth_offering(params, result):
+        return {"offered": False, "accepted": None, "detail": None}
+    accepted, detail = _send(_body(params, result), echo=False)
+    return {"offered": True, "accepted": accepted, "detail": detail}
 
 
 def _tiers(payload: Dict) -> str:
@@ -72,7 +85,8 @@ def _tiers(payload: Dict) -> str:
     return ", ".join(parts) or "no details"
 
 
-def _send(body: Dict) -> None:
+def _send(body: Dict, echo: bool = True) -> Tuple[Optional[bool], str]:
+    """POST the body; returns (accepted, message)."""
     data = json.dumps(body).encode("utf-8")
     headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
     req = urllib.request.Request(URL, data=data, headers=headers, method="POST")
@@ -80,12 +94,14 @@ def _send(body: Dict) -> None:
         with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
             payload = json.loads(resp.read().decode("utf-8") or "{}")
     except urllib.error.HTTPError as e:
-        print(f"[contribute] server refused ({e.code})", flush=True)
-        return
+        outcome = (None, f"server refused ({e.code})")
     except Exception as e:
-        print(f"[contribute] could not reach the public server: {e}", flush=True)
-        return
-    if payload.get("accepted"):
-        print(f"[contribute] accepted: your layout beat the server's - {_tiers(payload)} - thanks!", flush=True)
+        outcome = (None, f"could not reach the public server: {e}")
     else:
-        print(f"[contribute] not stored: {payload.get('reason', 'unknown')}", flush=True)
+        if payload.get("accepted"):
+            outcome = (True, f"accepted: your layout beat the server's - {_tiers(payload)} - thanks!")
+        else:
+            outcome = (False, f"not stored: {payload.get('reason', 'unknown')}")
+    if echo:
+        print(f"[contribute] {outcome[1]}", flush=True)
+    return outcome
